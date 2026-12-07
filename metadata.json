@@ -1,0 +1,6 @@
+{
+  "name": "AffectScope — Facial Emotion Detection System",
+  "description": "Computer vision facial expression analysis detecting neutral, angry, disgust, fear, happy, sad, and surprise with FACS action units and insights for psychology, security, and HCI.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
