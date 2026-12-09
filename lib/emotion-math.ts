@@ -1,5 +1,6 @@
 import {
   ActionUnit,
+  DetectedFaceSummary,
   DomainInsightDetail,
   DomainKey,
   EMOTION_KEYS,
@@ -856,6 +857,135 @@ export function exportSessionRecordsToCsv(records: SessionRecord[]): string {
 }
 
 /**
+ * Builds fallback FACS Action Units from emotion scores when a vision response omits them.
+ */
+export function buildFallbackActionUnits(
+  dominant: EmotionKey,
+  scores: EmotionScores
+): ActionUnit[] {
+  const confidence = scores[dominant];
+  const intensity: ActionUnit['intensity'] =
+    confidence >= 80 ? 'D' : confidence >= 55 ? 'C' : 'B';
+
+  const presets: Record<EmotionKey, ActionUnit[]> = {
+    neutral: [
+      {
+        code: 'AU0',
+        name: 'Resting Facial Tone',
+        intensity: 'A',
+        region: 'mid',
+        observation: 'Balanced facial musculature with relaxed brow and neutral lip closure.',
+      },
+      {
+        code: 'AU41',
+        name: 'Natural Lid Relaxation',
+        intensity: 'A',
+        region: 'upper',
+        observation: 'Unstrained upper eyelid aperture without brow furrow or squint.',
+      },
+    ],
+    happy: [
+      {
+        code: 'AU12',
+        name: 'Lip Corner Puller',
+        intensity,
+        region: 'lower',
+        observation: 'Zygomaticus major contraction elevating bilateral mouth corners.',
+      },
+      {
+        code: 'AU6',
+        name: 'Cheek Raiser',
+        intensity: confidence >= 65 ? 'C' : 'B',
+        region: 'mid',
+        observation: 'Orbicularis oculi activation raising cheeks and softening lower lids.',
+      },
+    ],
+    sad: [
+      {
+        code: 'AU1',
+        name: 'Inner Brow Raiser',
+        intensity,
+        region: 'upper',
+        observation: 'Medial frontalis elevation lifting inner eyebrow corners.',
+      },
+      {
+        code: 'AU15',
+        name: 'Lip Corner Depressor',
+        intensity: confidence >= 60 ? 'C' : 'B',
+        region: 'lower',
+        observation: 'Downward pull of mouth commissures indicating low-valence affect.',
+      },
+    ],
+    angry: [
+      {
+        code: 'AU4',
+        name: 'Brow Lowerer',
+        intensity,
+        region: 'upper',
+        observation: 'Corrugator contraction drawing eyebrows downward and medially.',
+      },
+      {
+        code: 'AU23',
+        name: 'Lip Tightener',
+        intensity: confidence >= 60 ? 'C' : 'B',
+        region: 'lower',
+        observation: 'Orbicularis oris compression narrowing and firming lip margin.',
+      },
+    ],
+    fear: [
+      {
+        code: 'AU1+2',
+        name: 'Brow Raiser',
+        intensity,
+        region: 'upper',
+        observation: 'Elevated and slightly drawn-together brows widening upper orbital zone.',
+      },
+      {
+        code: 'AU20',
+        name: 'Lip Stretcher',
+        intensity: confidence >= 60 ? 'C' : 'B',
+        region: 'lower',
+        observation: 'Horizontal retraction of lip corners signaling heightened vigilance.',
+      },
+    ],
+    disgust: [
+      {
+        code: 'AU9',
+        name: 'Nose Wrinkler',
+        intensity,
+        region: 'mid',
+        observation: 'Levator labii contraction creasing the nasal bridge.',
+      },
+      {
+        code: 'AU10',
+        name: 'Upper Lip Raiser',
+        intensity: confidence >= 60 ? 'C' : 'B',
+        region: 'lower',
+        observation: 'Upper lip elevation deepening the nasolabial fold.',
+      },
+    ],
+    surprise: [
+      {
+        code: 'AU1+2',
+        name: 'Outer & Inner Brow Raiser',
+        intensity,
+        region: 'upper',
+        observation: 'Arched elevation of entire eyebrow contour.',
+      },
+      {
+        code: 'AU26',
+        name: 'Jaw Drop',
+        intensity: confidence >= 60 ? 'C' : 'B',
+        region: 'lower',
+        observation: 'Relaxed mandible descent parting upper and lower lips.',
+      },
+    ],
+  };
+
+  return presets[dominant];
+}
+
+/**
  * Helper to construct a complete, normalized EmotionAnalysisResult from raw model output.
  */
 export function assembleAnalysisResult(params: {
@@ -871,6 +1001,7 @@ export function assembleAnalysisResult(params: {
   poseNote?: string;
   actionUnits: ActionUnit[];
   visualSummary: string;
+  faces?: DetectedFaceSummary[];
 }): EmotionAnalysisResult {
   const scores = normalizeEmotionScores(params.rawScores);
   const ranked = rankEmotions(scores);
@@ -884,6 +1015,16 @@ export function assembleAnalysisResult(params: {
     0,
     Math.min(100, Math.round(params.faceConfidence * 10) / 10)
   );
+  const effectiveActionUnits = (() => {
+    if (!params.faceDetected) return params.actionUnits;
+    if (params.actionUnits.length >= 2) return params.actionUnits;
+    const fallbacks = buildFallbackActionUnits(dominantEmotion, scores);
+    const seen = new Set(params.actionUnits.map((u) => u.code));
+    return [
+      ...params.actionUnits,
+      ...fallbacks.filter((u) => !seen.has(u.code)),
+    ].slice(0, 3);
+  })();
 
   const domainInsights = buildDomainInsights(
     dominantEmotion,
@@ -891,7 +1032,7 @@ export function assembleAnalysisResult(params: {
     scores,
     valence,
     arousal,
-    params.actionUnits
+    effectiveActionUnits
   );
 
   return {
@@ -910,8 +1051,9 @@ export function assembleAnalysisResult(params: {
     boundingBox,
     keypoints,
     poseNote: params.poseNote,
-    actionUnits: params.actionUnits,
+    actionUnits: effectiveActionUnits,
     visualSummary: params.visualSummary,
     domainInsights,
+    faces: params.faces,
   };
 }

@@ -130,17 +130,17 @@ export async function POST(req: NextRequest) {
       '6) Measure accurate normalized 0–100 image coordinates for facial keypoints: leftBrow (viewer-left eyebrow center), rightBrow (viewer-right eyebrow center), leftEye (viewer-left pupil center), rightEye (viewer-right pupil center), noseTip, mouthLeft (viewer-left mouth corner), mouthRight (viewer-right mouth corner), mouthTop (upper lip center), mouthBottom (lower lip center), and chin (lowest chin edge).',
       '7) Report poseNote as one of: "Frontal", "Slight Turn", or "Off-Axis".',
       isCamera
-        ? 'This frame comes from a live webcam feed cropped to 4:3; prioritize exact alignment of boundingBox and keypoints to the visible face.'
-        : 'List 2 to 4 active Facial Action Units with intensity A–E and concise anatomical observations.',
+        ? 'This frame comes from a live webcam feed cropped to 4:3; prioritize exact alignment of boundingBox and keypoints to the visible face, and list 2 to 3 active Facial Action Units with intensity A–E.'
+        : 'Always list 2 to 4 active Facial Action Units (or baseline AU0/AU41 if neutral) with intensity A–E and concise anatomical observations whenever faceDetected is true.',
       'If no human face is clearly visible, set faceDetected to false and faceConfidence to 0.',
-      'Return ONLY a compact, valid JSON object (keep observation and visualSummary concise, under 18 words each) matching this exact schema: {"faceDetected": boolean, "faceConfidence": number (0-100), "poseNote": string, "scores": {"neutral": number, "happy": number, "sad": number, "angry": number, "fear": number, "disgust": number, "surprise": number}, "boundingBox": {"x": number, "y": number, "width": number, "height": number}, "keypoints": {"leftBrow": {"x": number, "y": number}, "rightBrow": {"x": number, "y": number}, "leftEye": {"x": number, "y": number}, "rightEye": {"x": number, "y": number}, "noseTip": {"x": number, "y": number}, "mouthLeft": {"x": number, "y": number}, "mouthRight": {"x": number, "y": number}, "mouthTop": {"x": number, "y": number}, "mouthBottom": {"x": number, "y": number}, "chin": {"x": number, "y": number}}, "actionUnits": [{"code": string, "name": string, "intensity": "A"|"B"|"C"|"D"|"E", "region": "upper"|"mid"|"lower", "observation": string}], "visualSummary": string}.',
+      'Return ONLY a compact, valid JSON object (keep observation and visualSummary concise, under 15 words each; actionUnits MUST have at least 2 items when faceDetected is true) matching this exact schema: {"faceDetected": boolean, "faceConfidence": number (0-100), "poseNote": string, "scores": {"neutral": number, "happy": number, "sad": number, "angry": number, "fear": number, "disgust": number, "surprise": number}, "boundingBox": {"x": number, "y": number, "width": number, "height": number}, "keypoints": {"leftBrow": {"x": number, "y": number}, "rightBrow": {"x": number, "y": number}, "leftEye": {"x": number, "y": number}, "rightEye": {"x": number, "y": number}, "noseTip": {"x": number, "y": number}, "mouthLeft": {"x": number, "y": number}, "mouthRight": {"x": number, "y": number}, "mouthTop": {"x": number, "y": number}, "mouthBottom": {"x": number, "y": number}, "chin": {"x": number, "y": number}}, "actionUnits": [{"code": string, "name": string, "intensity": "A"|"B"|"C"|"D"|"E", "region": "upper"|"mid"|"lower", "observation": string}], "visualSummary": string}.',
     ].join(' ');
 
     const requestBody = JSON.stringify({
       model: GROQ_VISION_MODEL,
       temperature: accuracyMode === 'high' ? 0.1 : 0.2,
       reasoning_effort: 'none',
-      max_completion_tokens: 450,
+      max_completion_tokens: 500,
       response_format: { type: 'json_object' },
       messages: [
         {

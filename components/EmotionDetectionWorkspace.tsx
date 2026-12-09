@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Camera, Upload } from 'lucide-react';
 import {
@@ -8,7 +8,10 @@ import {
   assembleAnalysisResult,
   smoothEmotionAnalysis,
 } from '@/lib/emotion-math';
+import { analyzeDataUrlOnDevice } from '@/lib/mediapipe-vision';
+import { openPrintablePdfReport } from '@/lib/pdf-report';
 import {
+  AutoTrackEngine,
   DomainKey,
   EmotionAnalysisResult,
   EmotionKey,
@@ -29,7 +32,17 @@ import SessionHistorySection from './SessionHistorySection';
 import EmotionTaxonomySection from './EmotionTaxonomySection';
 
 const ALLOWED_FILE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_VIDEO_TYPES = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 80 * 1024 * 1024;
+const SESSION_STORAGE_KEY = 'affectscope_session_records_v1';
+
+export interface TimelineFrameItem {
+  id: string;
+  label: string;
+  dataUrl: string;
+  analysis: EmotionAnalysisResult;
+}
 
 function formatClockTime(date: Date): string {
   return date.toTimeString().slice(0, 8);
@@ -70,12 +83,40 @@ export default function EmotionDetectionWorkspace() {
   // Live camera accuracy & calibration controls
   const [accuracyMode, setAccuracyMode] = useState<VisionAccuracyMode>('high');
   const [smoothingPreset, setSmoothingPreset] = useState<SmoothingPreset>('balanced');
+  const [autoTrackEngine, setAutoTrackEngine] = useState<AutoTrackEngine>('on-device');
   const [neutralBaseline, setNeutralBaseline] = useState<NeutralBaselineProfile | null>(null);
   const [isCalibrating, setIsCalibrating] = useState(false);
 
+  const [batchTimeline, setBatchTimeline] = useState<TimelineFrameItem[]>([]);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [justSaved, setJustSaved] = useState(false);
+  const hasHydratedSessionRef = useRef(false);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as SessionRecord[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setSessionRecords(parsed);
+        }
+      }
+    } catch {
+      // Ignore malformed localStorage entries
+    } finally {
+      hasHydratedSessionRef.current = true;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hasHydratedSessionRef.current) return;
+    try {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessionRecords));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [sessionRecords]);
 
   const runServerVisionAnalysis = useCallback(
     async (params: {
@@ -218,34 +259,181 @@ export default function EmotionDetectionWorkspace() {
     previousCameraAnalysisRef.current = null;
   };
 
-  const handleUploadFile = async (file: File) => {
-    setErrorMessage(null);
+  const extractVideoKeyframes = async (file: File): Promise<{ label: string; dataUrl: string }[]> => {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const video = document.createElement('video');
+      video.src = objectUrl;
+      video.muted = true;
+      video.playsInline = true;
 
-    if (!ALLOWED_FILE_TYPES.has(file.type)) {
-      setErrorMessage('Unsupported file type. Please choose a JPEG, PNG, or WebP portrait image.');
+      await new Promise<void>((resolve, reject) => {
+        video.onloadedmetadata = () => resolve();
+        video.onerror = () => reject(new Error('Unable to decode video file in this browser.'));
+      });
+
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 4;
+      const frameCount = Math.min(8, Math.max(3, Math.ceil(duration / 3)));
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 480;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D context unavailable.');
+
+      const frames: { label: string; dataUrl: string }[] = [];
+      for (let i = 0; i < frameCount; i++) {
+        const targetTime = Math.min(
+          Math.max(0.1, duration - 0.1),
+          (duration * (i + 0.5)) / frameCount
+        );
+        video.currentTime = targetTime;
+        await new Promise<void>((resolve) => {
+          const onSeeked = () => {
+            video.removeEventListener('seeked', onSeeked);
+            resolve();
+          };
+          video.addEventListener('seeked', onSeeked);
+        });
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        frames.push({
+          label: `${targetTime.toFixed(1)}s`,
+          dataUrl: canvas.toDataURL('image/jpeg', 0.85),
+        });
+      }
+      return frames;
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  };
+
+  const handleUploadFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    setErrorMessage(null);
+    setBatchTimeline([]);
+
+    const first = files[0];
+
+    // Video upload -> extract keyframes & analyze on-device (0 API tokens)
+    if (files.length === 1 && (ALLOWED_VIDEO_TYPES.has(first.type) || /\.(mp4|webm|mov)$/i.test(first.name))) {
+      if (first.size > MAX_VIDEO_BYTES) {
+        setErrorMessage('Video exceeds the 80 MB limit. Please upload a shorter clip.');
+        return;
+      }
+      setIsAnalyzing(true);
+      try {
+        setMode('upload');
+        const extracted = await extractVideoKeyframes(first);
+        const timeline: TimelineFrameItem[] = [];
+        for (let i = 0; i < extracted.length; i++) {
+          const frame = extracted[i];
+          const res = await analyzeDataUrlOnDevice({
+            dataUrl: frame.dataUrl,
+            sourceLabel: `${first.name} (${frame.label})`,
+            sourceType: 'upload',
+          });
+          timeline.push({
+            id: `vid-${i}-${Date.now()}`,
+            label: frame.label,
+            dataUrl: frame.dataUrl,
+            analysis: res,
+          });
+        }
+        setBatchTimeline(timeline);
+        if (timeline.length > 0) {
+          setUploadedImageUrl(timeline[0].dataUrl);
+          setUploadedMimeType('image/jpeg');
+          setUploadedFileName(`${first.name} (${timeline[0].label})`);
+          setAnalysis(timeline[0].analysis);
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to process video file.');
+      } finally {
+        setIsAnalyzing(false);
+      }
       return;
     }
 
-    if (file.size > MAX_UPLOAD_BYTES) {
+    // Batch image upload (>1 images) -> analyze all on-device (0 API tokens)
+    if (files.length > 1) {
+      const validImages = files.filter((f) => ALLOWED_FILE_TYPES.has(f.type) && f.size <= MAX_UPLOAD_BYTES);
+      if (validImages.length === 0) {
+        setErrorMessage('No valid JPEG, PNG, or WebP images found under 10 MB.');
+        return;
+      }
+      setIsAnalyzing(true);
+      try {
+        setMode('upload');
+        const timeline: TimelineFrameItem[] = [];
+        for (let i = 0; i < validImages.length; i++) {
+          const file = validImages[i];
+          const dataUrl = await blobToDataUrl(file);
+          const res = await analyzeDataUrlOnDevice({
+            dataUrl,
+            sourceLabel: file.name,
+            sourceType: 'upload',
+          });
+          timeline.push({
+            id: `batch-${i}-${Date.now()}`,
+            label: file.name.slice(0, 18),
+            dataUrl,
+            analysis: res,
+          });
+        }
+        setBatchTimeline(timeline);
+        setUploadedImageUrl(timeline[0].dataUrl);
+        setUploadedMimeType('image/jpeg');
+        setUploadedFileName(timeline[0].label);
+        setAnalysis(timeline[0].analysis);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to process batch images.');
+      } finally {
+        setIsAnalyzing(false);
+      }
+      return;
+    }
+
+    // Single image upload -> run MediaPipe multi-face check + Groq Vision deep FACS
+    if (!ALLOWED_FILE_TYPES.has(first.type)) {
+      setErrorMessage('Unsupported file type. Choose JPEG, PNG, WebP, or MP4/WebM video.');
+      return;
+    }
+
+    if (first.size > MAX_UPLOAD_BYTES) {
       setErrorMessage('File exceeds the 10 MB upload limit. Please select a smaller image.');
       return;
     }
 
     try {
-      const dataUrl = await blobToDataUrl(file);
+      const dataUrl = await blobToDataUrl(first);
       setMode('upload');
       setUploadedImageUrl(dataUrl);
-      setUploadedMimeType(file.type);
-      setUploadedFileName(file.name);
+      setUploadedMimeType(first.type);
+      setUploadedFileName(first.name);
       previousCameraAnalysisRef.current = null;
+
+      // Detect multiple faces locally in parallel (0 tokens) so group overlays appear
+      const localCheckPromise = analyzeDataUrlOnDevice({
+        dataUrl,
+        sourceLabel: first.name,
+        sourceType: 'upload',
+      }).catch(() => null);
 
       await runServerVisionAnalysis({
         dataUrl,
-        mimeType: file.type,
-        sourceLabel: file.name,
+        mimeType: first.type,
+        sourceLabel: first.name,
         sourceType: 'upload',
         requestedAccuracy: 'high',
       });
+
+      const localCheck = await localCheckPromise;
+      if (localCheck?.faces && localCheck.faces.length > 1) {
+        setAnalysis((prev) => ({
+          ...prev,
+          faces: localCheck.faces,
+          visualSummary: `${prev.visualSummary} (${localCheck.faces?.length} faces detected in frame.)`,
+        }));
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to read selected file.');
     }
@@ -309,11 +497,58 @@ export default function EmotionDetectionWorkspace() {
   const handleAnalyzeCameraFrame = useCallback(
     async (
       dataUrl: string,
-      options?: { isAutoTrack?: boolean; calibrateNeutral?: boolean }
+      options?: { isAutoTrack?: boolean; calibrateNeutral?: boolean; useOnDevice?: boolean }
     ) => {
       if (!options?.isAutoTrack) {
         setCameraSnapshotUrl(dataUrl);
       }
+
+      if (options?.useOnDevice && !options?.calibrateNeutral) {
+        try {
+          let nextAnalysis = await analyzeDataUrlOnDevice({
+            dataUrl,
+            sourceLabel: `On-Device · ${formatClockTime(new Date())}`,
+            sourceType: 'camera',
+          });
+
+          if (nextAnalysis.faceDetected && neutralBaseline) {
+            const calibratedScores = applyBaselineCalibration(nextAnalysis.scores, neutralBaseline);
+            nextAnalysis = assembleAnalysisResult({
+              id: nextAnalysis.id,
+              timestamp: nextAnalysis.timestamp,
+              sourceLabel: nextAnalysis.sourceLabel,
+              sourceType: 'camera',
+              faceDetected: nextAnalysis.faceDetected,
+              faceConfidence: nextAnalysis.faceConfidence,
+              rawScores: calibratedScores,
+              boundingBox: nextAnalysis.boundingBox,
+              keypoints: nextAnalysis.keypoints,
+              poseNote: nextAnalysis.poseNote,
+              actionUnits: nextAnalysis.actionUnits,
+              visualSummary: nextAnalysis.visualSummary,
+              faces: nextAnalysis.faces,
+            });
+          }
+
+          if (options.isAutoTrack) {
+            nextAnalysis = smoothEmotionAnalysis(
+              previousCameraAnalysisRef.current,
+              nextAnalysis,
+              smoothingPreset
+            );
+          }
+
+          previousCameraAnalysisRef.current = nextAnalysis.faceDetected ? nextAnalysis : null;
+          setAnalysis(nextAnalysis);
+          setErrorMessage(null);
+        } catch (err) {
+          setErrorMessage(
+            err instanceof Error ? err.message : 'On-device MediaPipe tracking failed.'
+          );
+        }
+        return;
+      }
+
       await runServerVisionAnalysis({
         dataUrl,
         mimeType: 'image/jpeg',
@@ -325,7 +560,7 @@ export default function EmotionDetectionWorkspace() {
         calibrateNeutral: options?.calibrateNeutral,
       });
     },
-    [runServerVisionAnalysis]
+    [neutralBaseline, runServerVisionAnalysis, smoothingPreset]
   );
 
   const handleSaveToSession = () => {
@@ -467,7 +702,13 @@ export default function EmotionDetectionWorkspace() {
                   isAnalyzing={isAnalyzing}
                   errorMessage={errorMessage}
                   onClearError={() => setErrorMessage(null)}
-                  onUploadFile={handleUploadFile}
+                  onUploadFiles={handleUploadFiles}
+                  batchTimeline={batchTimeline}
+                  onSelectTimelineFrame={(item) => {
+                    setUploadedImageUrl(item.dataUrl);
+                    setUploadedFileName(item.label);
+                    setAnalysis(item.analysis);
+                  }}
                   onRunLiveVisionOnCurrent={handleRunLiveVisionOnCurrent}
                   onAnalyzeCameraFrame={handleAnalyzeCameraFrame}
                   onSaveToSession={handleSaveToSession}
@@ -477,6 +718,8 @@ export default function EmotionDetectionWorkspace() {
                   onAccuracyModeChange={setAccuracyMode}
                   smoothingPreset={smoothingPreset}
                   onSmoothingPresetChange={setSmoothingPreset}
+                  autoTrackEngine={autoTrackEngine}
+                  onAutoTrackEngineChange={setAutoTrackEngine}
                   neutralBaseline={neutralBaseline}
                   onClearBaseline={() => {
                     setNeutralBaseline(null);
@@ -511,6 +754,19 @@ export default function EmotionDetectionWorkspace() {
           onInspectRecord={handleInspectSessionRecord}
           onDeleteRecord={handleDeleteSessionRecord}
           onClearAll={() => setSessionRecords([])}
+          onExportPdf={() => {
+            const activeImage =
+              mode === 'upload'
+                ? uploadedImageUrl
+                : mode === 'camera'
+                ? cameraSnapshotUrl
+                : SAMPLE_PORTRAIT_IMAGES[activeSampleId]?.src ?? null;
+            openPrintablePdfReport({
+              analysis,
+              imageUrl: activeImage,
+              records: sessionRecords,
+            });
+          }}
         />
 
         {/* 7-Emotion FACS Taxonomy */}

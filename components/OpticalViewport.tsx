@@ -22,6 +22,7 @@ import {
 import { analyzeFramePixels, computeCoverCropRect } from '@/lib/camera-quality';
 import { EMOTION_TAXONOMY, generateFacialLandmarks } from '@/lib/emotion-math';
 import {
+  AutoTrackEngine,
   EmotionAnalysisResult,
   FrameQualityMetrics,
   InputSourceMode,
@@ -30,6 +31,7 @@ import {
   SmoothingPreset,
   VisionAccuracyMode,
 } from '@/lib/emotion-types';
+import type { TimelineFrameItem } from './EmotionDetectionWorkspace';
 import { SAMPLE_PORTRAIT_IMAGES } from './sample-portrait-images';
 
 interface OpticalViewportProps {
@@ -45,11 +47,13 @@ interface OpticalViewportProps {
   isAnalyzing: boolean;
   errorMessage: string | null;
   onClearError: () => void;
-  onUploadFile: (file: File) => void;
+  onUploadFiles: (files: File[]) => void;
+  batchTimeline: TimelineFrameItem[];
+  onSelectTimelineFrame: (item: TimelineFrameItem) => void;
   onRunLiveVisionOnCurrent: () => void;
   onAnalyzeCameraFrame: (
     dataUrl: string,
-    options?: { isAutoTrack?: boolean; calibrateNeutral?: boolean }
+    options?: { isAutoTrack?: boolean; calibrateNeutral?: boolean; useOnDevice?: boolean }
   ) => Promise<void>;
   onSaveToSession: () => void;
   justSaved: boolean;
@@ -59,6 +63,8 @@ interface OpticalViewportProps {
   onAccuracyModeChange: (mode: VisionAccuracyMode) => void;
   smoothingPreset: SmoothingPreset;
   onSmoothingPresetChange: (preset: SmoothingPreset) => void;
+  autoTrackEngine: AutoTrackEngine;
+  onAutoTrackEngineChange: (engine: AutoTrackEngine) => void;
   neutralBaseline: NeutralBaselineProfile | null;
   onClearBaseline: () => void;
   isCalibrating: boolean;
@@ -82,7 +88,9 @@ export default function OpticalViewport({
   isAnalyzing,
   errorMessage,
   onClearError,
-  onUploadFile,
+  onUploadFiles,
+  batchTimeline,
+  onSelectTimelineFrame,
   onRunLiveVisionOnCurrent,
   onAnalyzeCameraFrame,
   onSaveToSession,
@@ -92,6 +100,8 @@ export default function OpticalViewport({
   onAccuracyModeChange,
   smoothingPreset,
   onSmoothingPresetChange,
+  autoTrackEngine,
+  onAutoTrackEngineChange,
   neutralBaseline,
   onClearBaseline,
   isCalibrating,
@@ -238,6 +248,15 @@ export default function OpticalViewport({
 
     let cancelled = false;
     let timeoutId: number | null = null;
+    const isOnDevice = autoTrackEngine === 'on-device';
+    const intervalMs =
+      autoTrackEngine === 'on-device'
+        ? 450
+        : autoTrackEngine === 'groq-10s'
+        ? 10000
+        : autoTrackEngine === 'groq-20s'
+        ? 20000
+        : 30000;
 
     const runTick = async () => {
       if (cancelled) return;
@@ -252,14 +271,17 @@ export default function OpticalViewport({
       if (captured?.dataUrl) {
         inFlightRef.current = true;
         try {
-          await onAnalyzeCameraFrame(captured.dataUrl, { isAutoTrack: true });
+          await onAnalyzeCameraFrame(captured.dataUrl, {
+            isAutoTrack: true,
+            useOnDevice: isOnDevice,
+          });
         } finally {
           inFlightRef.current = false;
         }
       }
 
       if (!cancelled) {
-        timeoutId = window.setTimeout(runTick, 850);
+        timeoutId = window.setTimeout(runTick, intervalMs);
       }
     };
 
@@ -269,7 +291,7 @@ export default function OpticalViewport({
       cancelled = true;
       if (timeoutId !== null) window.clearTimeout(timeoutId);
     };
-  }, [cameraActive, autoTrack, mode, grabAlignedFrame, onAnalyzeCameraFrame]);
+  }, [cameraActive, autoTrack, autoTrackEngine, mode, grabAlignedFrame, onAnalyzeCameraFrame]);
 
   const startCamera = async () => {
     setCameraError(null);
@@ -341,10 +363,10 @@ export default function OpticalViewport({
     setCursorCoords({ x, y });
   };
 
-  const handleFileSelection = (file: File | undefined) => {
-    if (!file) return;
+  const handleFileSelection = (files: FileList | null | undefined) => {
+    if (!files || files.length === 0) return;
     onClearError();
-    onUploadFile(file);
+    onUploadFiles(Array.from(files));
   };
 
   const activeSampleImage =
@@ -490,11 +512,12 @@ export default function OpticalViewport({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/jpeg,image/png,image/webp"
-        aria-label="Upload facial portrait image"
+        multiple
+        accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
+        aria-label="Upload facial portrait images or video"
         className="sr-only"
         onChange={(e) => {
-          handleFileSelection(e.target.files?.[0]);
+          handleFileSelection(e.target.files);
           e.target.value = '';
         }}
       />
@@ -539,7 +562,7 @@ export default function OpticalViewport({
               onDrop={(e) => {
                 e.preventDefault();
                 setDragActive(false);
-                handleFileSelection(e.dataTransfer.files?.[0]);
+                handleFileSelection(e.dataTransfer.files);
               }}
               className={`flex h-full w-full flex-col items-center justify-center gap-4 bg-slate-50 px-6 text-center transition-colors ${
                 dragActive ? 'bg-blue-50/70' : ''
@@ -550,10 +573,10 @@ export default function OpticalViewport({
               </div>
               <div className="max-w-sm space-y-1.5">
                 <p className="font-display text-base font-semibold text-slate-900">
-                  Upload a portrait for facial emotion detection
+                  Upload photo(s) or video for facial emotion detection
                 </p>
                 <p className="text-sm text-slate-500">
-                  Drag and drop a front-facing JPEG, PNG, or WebP photo (up to 10 MB) to run live 7-class vision classification.
+                  Drag and drop single/batch JPEG, PNG, WebP photos (multi-face supported) or an MP4/WebM video for keyframe emotion timeline.
                 </p>
               </div>
               <button
@@ -562,7 +585,7 @@ export default function OpticalViewport({
                 className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 cursor-pointer"
               >
                 <Upload className="h-4 w-4" aria-hidden="true" />
-                <span>Choose Image File</span>
+                <span>Choose Image(s) or Video</span>
               </button>
             </div>
           ))}
@@ -823,6 +846,35 @@ export default function OpticalViewport({
             {/* Bounding Box & Corner Reticles */}
             {showOverlays && showBox && (
               <g>
+                {analysis.faces &&
+                  analysis.faces.length > 1 &&
+                  analysis.faces.slice(1).map((face) => {
+                    const faceColor = EMOTION_TAXONOMY[face.dominantEmotion].color;
+                    return (
+                      <g key={`secondary-face-${face.faceIndex}`}>
+                        <rect
+                          x={face.boundingBox.x}
+                          y={face.boundingBox.y}
+                          width={face.boundingBox.width}
+                          height={face.boundingBox.height}
+                          fill="none"
+                          stroke={faceColor}
+                          strokeWidth="0.3"
+                          strokeDasharray="1.2 0.8"
+                          strokeOpacity="0.85"
+                        />
+                        <text
+                          x={face.boundingBox.x + 0.8}
+                          y={Math.max(3, face.boundingBox.y - 0.8)}
+                          fill="#FFFFFF"
+                          fontSize="2.2"
+                          fontFamily="monospace"
+                        >
+                          {`F${face.faceIndex}: ${EMOTION_TAXONOMY[face.dominantEmotion].label} ${face.confidence.toFixed(0)}%`}
+                        </text>
+                      </g>
+                    );
+                  })}
                 <rect
                   x={analysis.boundingBox.x}
                   y={analysis.boundingBox.y}
@@ -998,7 +1050,42 @@ export default function OpticalViewport({
             </div>
           </div>
 
-          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {/* Auto-Track Engine & Interval */}
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11px] font-medium text-slate-500">
+                Auto-Track Engine (Rate-Limit Safe)
+              </span>
+              <div
+                role="group"
+                aria-label="Auto-track engine and interval"
+                className="grid grid-cols-4 gap-1 rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+              >
+                {(
+                  [
+                    { id: 'on-device', label: '0-Token' },
+                    { id: 'groq-10s', label: '10s' },
+                    { id: 'groq-20s', label: '20s' },
+                    { id: 'groq-30s', label: '30s' },
+                  ] as { id: AutoTrackEngine; label: string }[]
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={autoTrackEngine === item.id}
+                    onClick={() => onAutoTrackEngineChange(item.id)}
+                    className={`rounded-md px-1.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      autoTrackEngine === item.id
+                        ? 'bg-white text-slate-950 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Precision Mode */}
             <div className="flex flex-col gap-1.5">
               <span className="text-[11px] font-medium text-slate-500">Inference Precision</span>
@@ -1113,6 +1200,83 @@ export default function OpticalViewport({
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {/* Multi-Face Group Summary Strip (when >1 faces detected) */}
+      {analysis.faces && analysis.faces.length > 1 && (
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="mb-2 flex items-center justify-between text-xs">
+            <span className="font-display font-semibold text-slate-900">
+              Multi-Face Group Detection ({analysis.faces.length} Faces)
+            </span>
+            <span className="font-mono text-[11px] text-slate-500">
+              Primary: Face 1 ({dominantMeta.label})
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {analysis.faces.map((face) => {
+              const meta = EMOTION_TAXONOMY[face.dominantEmotion];
+              return (
+                <div
+                  key={`face-chip-${face.faceIndex}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs"
+                >
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: meta.color }}
+                    aria-hidden="true"
+                  />
+                  <span className="font-mono text-[11px] text-slate-500">F{face.faceIndex}</span>
+                  <span className="font-semibold text-slate-800">{meta.label}</span>
+                  <span className="font-mono text-[11px] text-slate-600">
+                    {face.confidence.toFixed(0)}%
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Batch / Video Emotion Timeline Strip */}
+      {mode === 'upload' && batchTimeline.length > 1 && (
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="mb-2 flex items-center justify-between text-xs">
+            <span className="font-display font-semibold text-slate-900">
+              Batch / Video Keyframe Timeline ({batchTimeline.length} Frames · 0 Tokens)
+            </span>
+            <span className="text-[11px] text-slate-500">Click any frame to inspect</span>
+          </div>
+          <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
+            {batchTimeline.map((item) => {
+              const meta = EMOTION_TAXONOMY[item.analysis.dominantEmotion];
+              const isSelected = uploadedFileName === item.label || analysis.id === item.analysis.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelectTimelineFrame(item)}
+                  className={`flex flex-col overflow-hidden rounded-lg border text-left transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'border-blue-600 ring-1 ring-blue-600 bg-blue-50/40'
+                      : 'border-slate-200 bg-slate-50 hover:border-slate-300'
+                  }`}
+                >
+                  <div className="relative aspect-[4/3] w-full bg-slate-900 overflow-hidden">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={item.dataUrl} alt={item.label} className="h-full w-full object-cover" />
+                  </div>
+                  <div className="px-1.5 py-1">
+                    <div className="truncate text-[10px] font-semibold" style={{ color: meta.color }}>
+                      {meta.label}
+                    </div>
+                    <div className="truncate font-mono text-[9px] text-slate-500">{item.label}</div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 

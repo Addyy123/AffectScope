@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Download, Eye, Trash2 } from 'lucide-react';
+import { Download, Eye, FileText, Trash2 } from 'lucide-react';
 import { EMOTION_TAXONOMY, exportSessionRecordsToCsv } from '@/lib/emotion-math';
 import { EMOTION_KEYS, EmotionKey, SessionRecord } from '@/lib/emotion-types';
 import { SessionTimelineChart } from './EmotionVisualizations';
@@ -12,6 +12,7 @@ interface SessionHistorySectionProps {
   onInspectRecord: (record: SessionRecord) => void;
   onDeleteRecord: (id: string) => void;
   onClearAll: () => void;
+  onExportPdf: () => void;
 }
 
 export default function SessionHistorySection({
@@ -20,6 +21,7 @@ export default function SessionHistorySection({
   onInspectRecord,
   onDeleteRecord,
   onClearAll,
+  onExportPdf,
 }: SessionHistorySectionProps) {
   const [filterEmotion, setFilterEmotion] = useState<'all' | EmotionKey>('all');
 
@@ -92,6 +94,14 @@ export default function SessionHistorySection({
             >
               <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Export JSON</span>
+            </button>
+            <button
+              type="button"
+              onClick={onExportPdf}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-medium text-blue-700 whitespace-nowrap shrink-0 transition-colors hover:bg-blue-100 cursor-pointer"
+            >
+              <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Export PDF Report</span>
             </button>
             {records.length > 0 && (
               <button

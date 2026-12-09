@@ -27,6 +27,18 @@ export type SmoothingPreset = 'off' | 'balanced' | 'stable';
 
 export type VisionAccuracyMode = 'fast' | 'high';
 
+export type AutoTrackEngine = 'on-device' | 'groq-10s' | 'groq-20s' | 'groq-30s';
+
+export interface DetectedFaceSummary {
+  faceIndex: number;
+  boundingBox: FaceBoundingBox;
+  keypoints?: FacialKeypoints;
+  dominantEmotion: EmotionKey;
+  confidence: number;
+  scores: EmotionScores;
+  actionUnits: ActionUnit[];
+}
+
 export interface Point2D {
   /** Normalized 0–100 percentage from left edge of image */
   x: number;
@@ -113,6 +125,7 @@ export interface EmotionAnalysisResult {
   actionUnits: ActionUnit[];
   visualSummary: string;
   domainInsights: Record<DomainKey, DomainInsightDetail>;
+  faces?: DetectedFaceSummary[];
 }
 
 export interface EmotionDefinition {
